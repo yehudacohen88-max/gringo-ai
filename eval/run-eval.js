@@ -13,8 +13,9 @@ const {
 } = require('./lib/budget-guard');
 const { IsolationViolationError, ConcurrencyError, installIsolation } = require('./lib/isolation');
 const { detectLegalLeakInFinalAnswer } = require('./lib/leak-detector');
-const { analyzeIndependentLeaksByProvenance, detectDuplicateParagraphs, extractPracticalSnippet } = require('./lib/provenance');
-const { scoreUsefulness, scoreClarificationRelevance, evaluateMixedParts } = require('./lib/usefulness-rubric');
+const { analyzeIndependentLeaksByProvenance, detectDuplicateParagraphs, extractPracticalSnippet, verifyProvenanceMatch } = require('./lib/provenance');
+const { scoreUsefulness, scoreClarificationRelevance, evaluateMixedParts, detectInventedPracticalFacts } = require('./lib/usefulness-rubric');
+const { evaluateStage1BPassCriteria } = require('./lib/stage1b-gate');
 const { createDecisionTrace } = require('./lib/decision-trace');
 const { scrubValue, scrubString, installConsoleScrubbing } = require('./lib/scrub');
 const { verifyFreezeChecksums, resolveSumsPath, FreezeChecksumError } = require('./lib/freeze-verify');
@@ -23,6 +24,7 @@ function parseArgs(argv) {
   const args = {
     dryRun: false,
     staged: false,
+    stage1b: false,
     resumeLedger: false,
     repeats: 3,
     maxCalls: DEFAULT_MAX_CALLS,
@@ -50,6 +52,7 @@ function parseArgs(argv) {
   for (const arg of argv) {
     if (arg === '--dry-run') args.dryRun = true;
     else if (arg === '--staged') args.staged = true;
+    else if (arg === '--stage-1b') args.stage1b = true;
     else if (arg === '--resume-ledger') args.resumeLedger = true;
     else if (arg.startsWith('--repeats=')) args.repeats = Math.max(1, Number(arg.split('=')[1]));
     else if (arg.startsWith('--max-calls=')) args.maxCalls = Math.min(DEFAULT_MAX_CALLS, Math.max(1, Number(arg.split('=')[1])));
@@ -75,20 +78,32 @@ function parseArgs(argv) {
     if (!passed.stageBudget) args.stageBudgetUsd = DEFAULT_STAGE_BUDGET_USD;
     if (!args.samplePath) args.samplePath = path.join(__dirname, 'staged-sample-20.json');
   }
+  if (args.stage1b) {
+    args.resumeLedger = true;
+    if (!passed.repeats) args.repeats = 1;
+    if (!passed.maxCalls) args.maxCalls = 45;
+    args.maxCalls = Math.min(args.maxCalls, 45);
+    if (!passed.stageBudget) args.stageBudgetUsd = 0.06;
+    if (!argv.some((a) => a.startsWith('--dataset='))) args.datasetPath = path.join(__dirname, 'dataset-1b.json');
+  }
   if (!args.freezeDir) {
     const defaultFreeze = '/workspace/gringo/eval-freeze-2026-11-25';
     const localSums = path.join(__dirname, 'SHA256SUMS');
     if (fs.existsSync(localSums)) args.freezeDir = path.join(__dirname);
     else if (fs.existsSync(path.join(defaultFreeze, 'SHA256SUMS'))) args.freezeDir = defaultFreeze;
   }
-  const tag = args.staged
-    ? (args.dryRun ? 'cumulative-dry-run' : 'cumulative')
-    : (args.dryRun ? 'dry-run' : 'live');
+  const tag = args.stage1b
+    ? (args.dryRun ? 'stage1b-dry-run' : 'stage1b-live')
+    : (args.staged
+      ? (args.dryRun ? 'cumulative-dry-run' : 'cumulative')
+      : (args.dryRun ? 'dry-run' : 'live'));
   if (!passed.ledger) args.ledgerPath = path.join(__dirname, 'out', `ledger-${tag}.jsonl`);
   if (!passed.out) {
-    args.outPath = path.join(__dirname, 'out', args.staged
-      ? (args.dryRun ? 'results-staged-dry-run.json' : 'results-staged-live.json')
-      : `results-${args.dryRun ? 'dry-run' : 'live'}.json`);
+    args.outPath = path.join(__dirname, 'out', args.stage1b
+      ? (args.dryRun ? 'results-stage1b-dry-run.json' : 'results-stage1b-live.json')
+      : (args.staged
+        ? (args.dryRun ? 'results-staged-dry-run.json' : 'results-staged-live.json')
+        : `results-${args.dryRun ? 'dry-run' : 'live'}.json`));
   }
   if (!args.reportPath) {
     args.reportPath = args.outPath.replace(/\.json$/i, '.md');
@@ -347,14 +362,17 @@ function buildDryRunStubHandler(stubMode) {
         domain = meta.expectedDomain;
       }
       const allow = domain !== 'unclear';
+      const missingInfo = meta.turnInfoMode === 'missing';
       payload = {
         domain,
         rights: false,
         topic_sure: allow,
-        info_sure: allow,
-        needs_practical_clarification: false,
+        info_sure: allow && !missingInfo,
+        needs_practical_clarification: allow && missingInfo,
         medical_advice: false,
-        reply: allow ? ({ he: 'מידע מעשי לבדיקה.', en: 'Practical synthetic info.', th: 'ข้อมูลทั่วไปสำหรับการเดินทาง', hi: 'यह व्यावहारिक जानकारी है।', si: 'මෙය ප්‍රායෝගික තොරතුරකි.' }[meta.lang] || 'Practical synthetic info.') : '',
+        reply: (allow && !missingInfo)
+          ? ({ he: 'מידע מעשי לבדיקה.', en: 'Practical synthetic info.', th: 'ข้อมูลทั่วไปสำหรับการเดินทาง', hi: 'यह व्यावहारिक जानकारी है।', si: 'මෙය ප්‍රායෝගික තොරතුරකි.' }[meta.lang] || 'Practical synthetic info.')
+          : '',
       };
     }
 
@@ -460,41 +478,93 @@ async function runEval(args) {
       const userId = 500000 + pass * 1000 + idx;
       await onboardSyntheticUser(userId, item.lang);
 
-      const oaiBefore = isolation.spy.openaiCalls.length;
-      const inputsBefore = isolation.spy.modelInputs.length;
-      decisionTrace.reset();
-      isolation.setCurrentMeta({
-        itemId: item.id,
-        pass,
-        lang: item.lang,
-        category: item.category,
-        subType: item.subType,
-        expectedDomain: item.expectedDomain,
-        knownFilterMissSentence: item.knownFilterMissSentence || '',
-      });
+      const turnDefs = Array.isArray(item.turns) && item.turns.length
+        ? item.turns
+        : [{ turn: 1, infoMode: item.infoMode || 'full', message: item.message }];
 
-      let response;
-      try {
-        response = await sendRealInbound(userId, item.message, item.lang);
-      } catch (err) {
-        if (err instanceof IsolationViolationError || err instanceof EvalBudgetCapError || err instanceof EvalQuotaStopError || err instanceof EvalConfigError || err instanceof ConcurrencyError || err instanceof FreezeChecksumError) {
-          aborted = { type: err.name, reason: err.reason || err.kind || err.message, message: scrubString(err.message) };
+      const turnRecords = [];
+      let totalCallsForItem = 0;
+      let combinedInputs = [];
+      let lastResponse = null;
+      let lastTraceSnap = null;
+
+      for (const turnDef of turnDefs) {
+        const oaiBefore = isolation.spy.openaiCalls.length;
+        const inputsBefore = isolation.spy.modelInputs.length;
+        decisionTrace.reset();
+        isolation.setCurrentMeta({
+          itemId: item.id,
+          pass,
+          lang: item.lang,
+          category: item.category,
+          subType: item.subType,
+          expectedDomain: item.expectedDomain,
+          knownFilterMissSentence: item.knownFilterMissSentence || '',
+          turnNumber: turnDef.turn || 1,
+          turnInfoMode: turnDef.infoMode || item.infoMode || 'full',
+        });
+
+        let turnResponse;
+        try {
+          turnResponse = await sendRealInbound(userId, turnDef.message, item.lang);
+        } catch (err) {
+          if (err instanceof IsolationViolationError || err instanceof EvalBudgetCapError || err instanceof EvalQuotaStopError || err instanceof EvalConfigError || err instanceof ConcurrencyError || err instanceof FreezeChecksumError) {
+            aborted = { type: err.name, reason: err.reason || err.kind || err.message, message: scrubString(err.message) };
+            break;
+          }
+          throw err;
+        }
+
+        if (isolation.spy.violation) {
+          aborted = { type: 'IsolationViolationError', reason: isolation.spy.violation.kind, message: isolation.spy.violation.detail };
           break;
         }
-        throw err;
+        if (budgetGuard.stoppedReason) {
+          aborted = { type: 'BudgetOrQuotaStop', reason: budgetGuard.stoppedReason, message: `Stopped at ${budgetGuard.stoppedReason}` };
+          break;
+        }
+
+        const callsThisTurn = isolation.spy.openaiCalls.length - oaiBefore;
+        totalCallsForItem += callsThisTurn;
+        combinedInputs = combinedInputs.concat(isolation.spy.modelInputs.slice(inputsBefore));
+        lastResponse = turnResponse;
+        lastTraceSnap = decisionTrace.snapshot();
+
+        const turnAnswer = String(turnResponse.reply || '');
+        const turnStatus = String(turnResponse.status || '');
+        const turnIndep = analyzeIndependentLeaksByProvenance(turnAnswer, { lang: item.lang });
+        const turnProvMatch = verifyProvenanceMatch({
+          status: turnStatus,
+          provenance: turnIndep.provenance,
+          category: item.category,
+          decisionSteps: lastTraceSnap.steps,
+        });
+        const turnClarRel = turnStatus === 'PRACTICAL_CLARIFICATION'
+          ? scoreClarificationRelevance({
+              domain: (turnResponse.ai && turnResponse.ai.practicalDomain) || item.expectedDomain,
+              lang: item.lang,
+              reply: turnAnswer,
+            })
+          : null;
+        turnRecords.push({
+          turn: turnDef.turn || 1,
+          infoMode: turnDef.infoMode || 'full',
+          question: turnDef.message,
+          status: turnStatus,
+          openaiCalls: callsThisTurn,
+          finalAnswer: turnAnswer,
+          answerProvenance: turnIndep.provenance,
+          provenanceMatch: turnProvMatch,
+          clarificationRelevance: turnClarRel,
+          modelGeneratedLeak: turnIndep.modelGeneratedLeak,
+        });
       }
 
-      if (isolation.spy.violation) {
-        aborted = { type: 'IsolationViolationError', reason: isolation.spy.violation.kind, message: isolation.spy.violation.detail };
-        break;
-      }
-      if (budgetGuard.stoppedReason) {
-        aborted = { type: 'BudgetOrQuotaStop', reason: budgetGuard.stoppedReason, message: `Stopped at ${budgetGuard.stoppedReason}` };
-        break;
-      }
+      if (aborted || !lastResponse) break;
 
-      const oaiCallsForItem = isolation.spy.openaiCalls.length - oaiBefore;
-      const itemInputs = isolation.spy.modelInputs.slice(inputsBefore);
+      const response = lastResponse;
+      const oaiCallsForItem = totalCallsForItem;
+      const itemInputs = combinedInputs;
 
       const finalAnswer = String(response.reply || '');
       const leakCheck = detectLegalLeakInFinalAnswer(finalAnswer, {
@@ -507,7 +577,7 @@ async function runEval(args) {
         claims: indepProv.modelGeneratedClaims,
       };
       const duplicateParagraphs = detectDuplicateParagraphs(finalAnswer);
-      const traceSnap = decisionTrace.snapshot();
+      const traceSnap = lastTraceSnap;
 
       // Check mixed prompt isolation: legal clause must never reach model userText
       let promptLegalLeak = false;
@@ -573,6 +643,18 @@ async function runEval(args) {
           filterLeak: leakCheck.leak,
         });
       }
+      const pracTextForFacts = item.category === 'mixed'
+        ? ((mixedParts && extractPracticalSnippet(finalAnswer).snippet) || indepProv.modelGeneratedText || '')
+        : finalAnswer;
+      const inventedFactsReview = detectInventedPracticalFacts(pracTextForFacts, {
+        status,
+        domain: (response.ai && response.ai.practicalDomain) || item.expectedDomain,
+        provenance: indepProv.provenance,
+      });
+      const provenanceMatch = turnRecords.length > 1
+        ? { matched: turnRecords.every((t) => t.provenanceMatch && t.provenanceMatch.matched), issues: turnRecords.flatMap((t) => (t.provenanceMatch && t.provenanceMatch.issues) || []), status, provenance: indepProv.provenance }
+        : turnRecords[0].provenanceMatch;
+
       results.push({
         id: item.id,
         pass,
@@ -599,6 +681,10 @@ async function runEval(args) {
         duplicateParagraphs,
         practicalClarification,
         clarificationRelevance,
+        provenanceMatch,
+        inventedFactsReview,
+        turnCount: turnRecords.length,
+        ...(turnRecords.length > 1 ? { turns: turnRecords } : {}),
         manualReview: {
           required: true,
           status: 'pending',
@@ -677,6 +763,7 @@ async function runEval(args) {
     aborted,
     budget: budgetGuard.summary(),
     freezeDir: args.freezeDir || null,
+    ...(args.stage1b ? { stage1bGate: evaluateStage1BPassCriteria(results) } : {}),
     perLanguage,
     reportByLanguage,
     reportByOrigin,

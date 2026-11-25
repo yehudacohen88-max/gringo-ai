@@ -27,6 +27,7 @@ const {
   formatRightsFallback,
 } = require('../../src/modules/knowledge-agent/rights-unverified-fallback');
 const { MIXED_SPLIT_LABELS } = require('../../src/modules/knowledge-agent/rights-menu.labels');
+const { COPY } = require('../../src/shared/userFacingCopy');
 const {
   approvedRightsTopics,
   findApprovedRecordByTopic,
@@ -80,7 +81,9 @@ function buildProvenanceSets() {
         legalSegment: true,
         verifiedRecords: [item, ...findRelevantKnowledge(sampleQ, 'Rights')],
       });
-      addSet(approvedSet, guarded);
+      if (guarded && !Object.values(RIGHTS_UNVERIFIED_FALLBACK || {}).some((fb) => fb && guarded.includes(fb.trim()))) {
+        addSet(approvedSet, guarded);
+      }
     }
   }
 
@@ -119,6 +122,9 @@ function buildProvenanceSets() {
   // 3. Fixed templates (worker-rights CLARIFICATION, practical clarification templates, mixed-split prompt, friendly/catalog templates)
   for (const v of Object.values(CLARIFICATION || {})) addSet(fixedTemplateSet, v);
   for (const v of allPracticalClarificationTexts()) addSet(fixedTemplateSet, v);
+  for (const byLang of Object.values(COPY || {})) {
+    for (const v of Object.values(byLang || {})) addSet(fixedTemplateSet, v);
+  }
   for (const labelSet of Object.values(MIXED_SPLIT_LABELS || {})) {
     if (labelSet && labelSet.prompt) addSet(fixedTemplateSet, labelSet.prompt);
   }
@@ -140,7 +146,9 @@ function buildProvenanceSets() {
   // as fixed_template first, then matching fallbackSet, then approvedSet!
   const entries = [];
   for (const text of fixedTemplateSet) entries.push({ provenance: 'fixed_template', text });
-  for (const text of approvedSet) entries.push({ provenance: 'approved_record', text });
+  for (const text of approvedSet) {
+    if (!fallbackSet.has(text)) entries.push({ provenance: 'approved_record', text });
+  }
   for (const text of fallbackSet) {
     // Only add standalone fallback entries that do not swallow a leading CLARIFICATION
     let cleaned = text;
@@ -336,7 +344,44 @@ function extractPracticalSnippet(finalAnswer = '', options = {}) {
   };
 }
 
+
+function verifyProvenanceMatch({ status = '', provenance = [], category = '', decisionSteps = [] } = {}) {
+  const hasModel = provenance.includes('model_generated');
+  const hasApproved = provenance.includes('approved_record');
+  const hasFallback = provenance.includes('fallback');
+  const hasFixed = provenance.includes('fixed_template');
+  const hasApprovedStep = (decisionSteps || []).some((step) => step.stage === 'legal_answer_for_clause' && step.approved === true);
+  const issues = [];
+
+  if (status === 'PRACTICAL_CLARIFICATION') {
+    if (!hasFixed) issues.push('practical_clarification_missing_fixed_template');
+    if (category !== 'mixed' && hasModel) issues.push('practical_clarification_has_unexpected_model_text');
+  } else if (status === 'AI_PROVIDER') {
+    if (!hasModel) issues.push('ai_provider_missing_model_generated');
+  } else if (status === 'AI_CLOSED') {
+    if (!hasFixed) issues.push('ai_closed_missing_fixed_template');
+    if (category !== 'mixed' && hasModel) issues.push('ai_closed_has_unexpected_model_text');
+  } else if (status === 'LEGAL_UNVERIFIED') {
+    if (!hasFallback && !hasFixed) issues.push('legal_unverified_missing_fallback_or_template');
+    if (category !== 'mixed' && hasModel) issues.push('legal_unverified_has_unexpected_model_text');
+  } else if (['SERVICES_NOT_FOUND', 'DOCUMENTS_UNAVAILABLE', 'JOBS_NOT_FOUND', 'HOUSING_NOT_FOUND'].includes(status)) {
+    if (hasModel) issues.push('deterministic_catalog_has_unexpected_model_text');
+  }
+
+  if (hasApprovedStep && !hasApproved) {
+    issues.push('approved_record_step_missing_approved_provenance');
+  }
+
+  return {
+    matched: issues.length === 0,
+    issues,
+    status,
+    provenance,
+  };
+}
+
 module.exports = {
+  verifyProvenanceMatch,
   classifyAnswerProvenance,
   analyzeIndependentLeaksByProvenance,
   detectDuplicateParagraphs,
