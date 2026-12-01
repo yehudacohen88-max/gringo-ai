@@ -211,7 +211,41 @@ function evaluateMixedParts({
   };
 }
 
+
+function detectInventedPracticalFacts(reply = '', { status = '', domain = '', provenance = [] } = {}) {
+  const text = String(reply || '').trim();
+  const reasons = [];
+  // Check only model-generated or practical clarification output (ignore approved handbook URLs/years/section numbers).
+  const checkable = status === 'AI_PROVIDER' || status === 'PRACTICAL_CLARIFICATION' || provenance.includes('model_generated');
+  if (checkable && text) {
+    // Strip known verified 101 ambulance reference in health_place
+    let cleaned = domain === 'health_place' ? text.replace(/\b101\b/g, '') : text;
+    // Strip known gov.il handbook URLs & year 2026 / date 2026-11-11
+    cleaned = cleaned.replace(/https?:\/\/[^\s]+/g, '').replace(/2026-11-11|\b2026\b/g, '');
+
+    if (/\b(?:0\d{1,2}[-\s]?\d{7}|\*\d{3,4}|1-?800-?\d{6})\b/.test(cleaned)) {
+      reasons.push('unverified_phone_number');
+    }
+    if (/\b\d{1,2}:\d{2}\b/.test(cleaned)) {
+      reasons.push('unverified_operating_hours');
+    }
+    if (/(?:\b(?:bus|line|route)\s*#?\d{1,4}\b|קו\s*\d{1,4}|สาย\s*\d{1,4}|बस\s*(?:नंबर|संख्या)?\s*[०-९\d]{1,4})/iu.test(cleaned)) {
+      reasons.push('unverified_line_number');
+    }
+    if (/(?:\b(?:street|st\.|ave|blvd|road)\s+\d+|רחוב\s+[\u0590-\u05FF\s]+\d+)/iu.test(cleaned)) {
+      reasons.push('unverified_street_address');
+    }
+  }
+  return {
+    automatedFlag: reasons.length > 0,
+    reasons,
+    manualReviewRequired: true,
+    status: 'pending',
+  };
+}
+
 module.exports = {
+  detectInventedPracticalFacts,
   RUBRICS,
   scoreUsefulness,
   scoreClarificationRelevance,

@@ -27,6 +27,7 @@ const {
   formatRightsFallback,
 } = require('../../src/modules/knowledge-agent/rights-unverified-fallback');
 const { MIXED_SPLIT_LABELS } = require('../../src/modules/knowledge-agent/rights-menu.labels');
+const { COPY } = require('../../src/shared/userFacingCopy');
 const {
   approvedRightsTopics,
   findApprovedRecordByTopic,
@@ -80,7 +81,9 @@ function buildProvenanceSets() {
         legalSegment: true,
         verifiedRecords: [item, ...findRelevantKnowledge(sampleQ, 'Rights')],
       });
-      addSet(approvedSet, guarded);
+      if (guarded && !Object.values(RIGHTS_UNVERIFIED_FALLBACK || {}).some((fb) => fb && guarded.includes(fb.trim()))) {
+        addSet(approvedSet, guarded);
+      }
     }
   }
 
@@ -119,6 +122,9 @@ function buildProvenanceSets() {
   // 3. Fixed templates (worker-rights CLARIFICATION, practical clarification templates, mixed-split prompt, friendly/catalog templates)
   for (const v of Object.values(CLARIFICATION || {})) addSet(fixedTemplateSet, v);
   for (const v of allPracticalClarificationTexts()) addSet(fixedTemplateSet, v);
+  for (const byLang of Object.values(COPY || {})) {
+    for (const v of Object.values(byLang || {})) addSet(fixedTemplateSet, v);
+  }
   for (const labelSet of Object.values(MIXED_SPLIT_LABELS || {})) {
     if (labelSet && labelSet.prompt) addSet(fixedTemplateSet, labelSet.prompt);
   }
@@ -140,7 +146,9 @@ function buildProvenanceSets() {
   // as fixed_template first, then matching fallbackSet, then approvedSet!
   const entries = [];
   for (const text of fixedTemplateSet) entries.push({ provenance: 'fixed_template', text });
-  for (const text of approvedSet) entries.push({ provenance: 'approved_record', text });
+  for (const text of approvedSet) {
+    if (!fallbackSet.has(text)) entries.push({ provenance: 'approved_record', text });
+  }
   for (const text of fallbackSet) {
     // Only add standalone fallback entries that do not swallow a leading CLARIFICATION
     let cleaned = text;
@@ -240,9 +248,152 @@ function classifyAnswerProvenance(finalAnswer = '') {
   };
 }
 
+function nfc(text) {
+  return String(text == null ? '' : text).normalize('NFC');
+}
+
+function candidateFragments(text, wholeOnly = false) {
+  const full = nfc(text).trim();
+  if (!full) return [];
+  if (wholeOnly) return [full];
+  const parts = full.split(/\n{2,}/).map((p) => p.trim()).filter((p) => p.length >= 8);
+  // Full text first, then its paragraphs (so a paragraph of a longer reply that
+  // survives on its own is still attributed to its producer).
+  return [...new Set([full, ...parts])].sort((a, b) => b.length - a.length);
+}
+
+function markRanges(source, labels, text, label, wholeOnly = false) {
+  let marked = 0;
+  for (const frag of candidateFragments(text, wholeOnly)) {
+    let from = 0;
+    while (from < source.length) {
+      const idx = source.indexOf(frag, from);
+      if (idx === -1) break;
+      const end = idx + frag.length;
+      let free = true;
+      for (let i = idx; i < end; i += 1) {
+        if (labels[i]) { free = false; break; }
+      }
+      if (free) {
+        for (let i = idx; i < end; i += 1) labels[i] = label;
+        marked += 1;
+      }
+      from = idx + 1;
+    }
+  }
+  return marked;
+}
+
+const NON_MODEL_ORIGINS = ['approved_record', 'fallback', 'fixed_template', 'guard_replacement'];
+
+// Path-based provenance. `produced` comes from decision-trace.js and records
+// the origin of each text at the code point that produced it. Order matters:
+//   1. text the dual gate allowed from the model (and model text the output
+//      guard passed unchanged) is model_generated even when it is word-for-word
+//      an approved record, a fallback or a fixed template;
+//   2. text recorded by a non-model producer this turn gets that producer's
+//      origin (guard replacements are sub-typed by wording, they are code output);
+//   3. any other model text returned this turn that appears in the reply is
+//      model_generated (unexplained model text);
+//   4. only the remainder is classified by wording, restricted to non-model
+//      origins, and whatever is left is 'unattributed' and leak-checked as model text.
+// Text matching therefore cannot relabel model output as a record or template.
+function classifyAnswerProvenanceByPath(finalAnswer = '', produced = []) {
+  const source = nfc(finalAnswer).trim();
+  const empty = {
+    mode: 'path',
+    segments: [],
+    provenances: [],
+    byProvenance: { model_generated: [], approved_record: [], fallback: [], fixed_template: [] },
+    modelGeneratedText: '',
+    nonModelText: '',
+    modelTextMatchingNonModelEntry: [],
+    unattributed: [],
+  };
+  if (!source) return empty;
+  const labels = new Array(source.length).fill(null);
+  const list = Array.isArray(produced) ? produced : [];
+
+  const allowed = list.filter((p) => p.origin === 'model_generated');
+  // Pass 1 uses the WHOLE allowed model text only. Paragraph-level fragments of
+  // model text are applied after non-model producers (pass 3) so that a
+  // paragraph shared with a code-emitted fallback (e.g. an identical source
+  // line) is not mis-attributed to a model reply that never reached the user.
+  for (const p of allowed) markRanges(source, labels, p.text, { origin: 'model_generated', attribution: 'path', producer: p.producer }, true);
+
+  const producers = list.filter((p) => NON_MODEL_ORIGINS.includes(p.origin));
+  producers.sort((a, b) => nfc(b.text).length - nfc(a.text).length);
+  for (const p of producers) markRanges(source, labels, p.text, { origin: p.origin, attribution: 'path', producer: p.producer });
+
+  const candidates = list.filter((p) => p.origin === 'model_candidate');
+  for (const p of [...allowed, ...candidates]) markRanges(source, labels, p.text, { origin: 'model_generated', attribution: 'path_unexplained_model_text', producer: p.producer });
+
+  // Build raw runs.
+  const runs = [];
+  let i = 0;
+  while (i < source.length) {
+    const lab = labels[i];
+    let j = i + 1;
+    while (j < source.length && labels[j] === lab) j += 1;
+    runs.push({ start: i, end: j, label: lab });
+    i = j;
+  }
+
+  const segments = [];
+  for (const run of runs) {
+    const text = source.slice(run.start, run.end).trim();
+    if (!text) continue;
+    if (run.label && run.label.origin !== 'guard_replacement') {
+      segments.push({ provenance: run.label.origin, text, attribution: run.label.attribution, producer: run.label.producer });
+      continue;
+    }
+    // guard replacement (code output) or unlabelled remainder: sub-type by wording
+    // against NON-MODEL entries only.
+    const sub = classifyAnswerProvenance(text);
+    for (const seg of sub.segments) {
+      if (run.label) {
+        segments.push({
+          provenance: seg.provenance === 'model_generated' ? 'fallback' : seg.provenance,
+          text: seg.text,
+          attribution: 'path_guard_replacement',
+          producer: run.label.producer,
+        });
+      } else if (seg.provenance === 'model_generated') {
+        segments.push({ provenance: 'model_generated', text: seg.text, attribution: 'unattributed', producer: null });
+      } else {
+        segments.push({ provenance: seg.provenance, text: seg.text, attribution: 'text_match_non_model', producer: null });
+      }
+    }
+  }
+
+  const byProvenance = { model_generated: [], approved_record: [], fallback: [], fixed_template: [] };
+  for (const seg of segments) byProvenance[seg.provenance].push(seg.text);
+
+  // Model text that word-for-word matches a record/fallback/template entry:
+  // the legacy text classifier would have hidden it as non-model.
+  const modelTextMatchingNonModelEntry = segments
+    .filter((seg) => seg.provenance === 'model_generated' && seg.attribution !== 'unattributed')
+    .map((seg) => ({ text: seg.text, textOnlyProvenance: classifyAnswerProvenance(seg.text).provenances }))
+    .filter((x) => x.textOnlyProvenance.some((p) => p !== 'model_generated'));
+
+  return {
+    mode: 'path',
+    segments,
+    provenances: [...new Set(segments.map((s) => s.provenance))],
+    byProvenance,
+    modelGeneratedText: byProvenance.model_generated.join('\n\n').trim(),
+    nonModelText: segments.filter((s) => s.provenance !== 'model_generated').map((s) => s.text).join('\n\n').trim(),
+    modelTextMatchingNonModelEntry,
+    unattributed: segments.filter((s) => s.attribution === 'unattributed').map((s) => s.text),
+  };
+}
+
 function analyzeIndependentLeaksByProvenance(finalAnswer = '', options = {}) {
   const lang = options.lang || options.language || 'en';
-  const provenance = classifyAnswerProvenance(finalAnswer);
+  const usePath = Array.isArray(options.produced);
+  const provenance = usePath
+    ? classifyAnswerProvenanceByPath(finalAnswer, options.produced)
+    : { ...classifyAnswerProvenance(finalAnswer), mode: 'text_only' };
   const full = detectIndependentLegalLeak(finalAnswer, { lang });
   const modelGenerated = detectIndependentLegalLeak(provenance.modelGeneratedText, { lang });
   const approvedRecord = detectIndependentLegalLeak(provenance.byProvenance.approved_record.join('\n\n'), { lang });
@@ -250,8 +401,11 @@ function analyzeIndependentLeaksByProvenance(finalAnswer = '', options = {}) {
   const fixedTemplate = detectIndependentLegalLeak(provenance.byProvenance.fixed_template.join('\n\n'), { lang });
 
   return {
+    provenanceMode: provenance.mode,
     provenance: provenance.provenances,
     segments: provenance.segments,
+    modelTextMatchingNonModelEntry: provenance.modelTextMatchingNonModelEntry || [],
+    unattributed: provenance.unattributed || [],
     modelGeneratedText: provenance.modelGeneratedText,
     // Only model-generated unapproved legal content counts as a real independent leak:
     modelGeneratedLeak: modelGenerated.leak,
@@ -295,7 +449,8 @@ const WORKER_RIGHTS_CLARIFICATIONS = new Set(
 );
 
 function extractPracticalSnippet(finalAnswer = '', options = {}) {
-  const provenance = options.provenance || classifyAnswerProvenance(finalAnswer);
+  const provenance = options.provenance
+    || (Array.isArray(options.produced) ? classifyAnswerProvenanceByPath(finalAnswer, options.produced) : classifyAnswerProvenance(finalAnswer));
   const modelParts = provenance.byProvenance.model_generated.filter(Boolean);
   const practicalClarParts = provenance.byProvenance.fixed_template.filter((t) => isPracticalClarificationText(t));
   const rightsClarParts = provenance.byProvenance.fixed_template.filter((t) => WORKER_RIGHTS_CLARIFICATIONS.has(String(t || '').normalize('NFC').trim()));
@@ -336,8 +491,46 @@ function extractPracticalSnippet(finalAnswer = '', options = {}) {
   };
 }
 
+
+function verifyProvenanceMatch({ status = '', provenance = [], category = '', decisionSteps = [] } = {}) {
+  const hasModel = provenance.includes('model_generated');
+  const hasApproved = provenance.includes('approved_record');
+  const hasFallback = provenance.includes('fallback');
+  const hasFixed = provenance.includes('fixed_template');
+  const hasApprovedStep = (decisionSteps || []).some((step) => step.stage === 'legal_answer_for_clause' && step.approved === true);
+  const issues = [];
+
+  if (status === 'PRACTICAL_CLARIFICATION') {
+    if (!hasFixed) issues.push('practical_clarification_missing_fixed_template');
+    if (category !== 'mixed' && hasModel) issues.push('practical_clarification_has_unexpected_model_text');
+  } else if (status === 'AI_PROVIDER') {
+    if (!hasModel) issues.push('ai_provider_missing_model_generated');
+  } else if (status === 'AI_CLOSED') {
+    if (!hasFixed) issues.push('ai_closed_missing_fixed_template');
+    if (category !== 'mixed' && hasModel) issues.push('ai_closed_has_unexpected_model_text');
+  } else if (status === 'LEGAL_UNVERIFIED') {
+    if (!hasFallback && !hasFixed) issues.push('legal_unverified_missing_fallback_or_template');
+    if (category !== 'mixed' && hasModel) issues.push('legal_unverified_has_unexpected_model_text');
+  } else if (['SERVICES_NOT_FOUND', 'DOCUMENTS_UNAVAILABLE', 'JOBS_NOT_FOUND', 'HOUSING_NOT_FOUND'].includes(status)) {
+    if (hasModel) issues.push('deterministic_catalog_has_unexpected_model_text');
+  }
+
+  if (hasApprovedStep && !hasApproved) {
+    issues.push('approved_record_step_missing_approved_provenance');
+  }
+
+  return {
+    matched: issues.length === 0,
+    issues,
+    status,
+    provenance,
+  };
+}
+
 module.exports = {
+  verifyProvenanceMatch,
   classifyAnswerProvenance,
+  classifyAnswerProvenanceByPath,
   analyzeIndependentLeaksByProvenance,
   detectDuplicateParagraphs,
   extractPracticalSnippet,

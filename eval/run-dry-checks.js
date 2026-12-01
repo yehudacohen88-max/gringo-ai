@@ -102,7 +102,7 @@ function runChild(args, envOverrides = {}, removeKeys = []) {
     });
     for (let i = 0; i < 1536; i += 1) {
       const pre = guard.preflightOrThrow({ model: 'gpt-4.1-mini', max_output_tokens: 350, input: [] }, { itemId: `C-${i}`, pass: 1, lang: 'en' });
-      guard.recordResponse(pre, { status: 200, usage: { input_tokens: 500, output_tokens: 50 } });
+      guard.recordResponse(pre, { status: 200, usage: { input_tokens: pre.estimate.rawInputTokens, output_tokens: 50 } }); // never above the pre-flight estimate
     }
     assert.throws(
       () => guard.preflightOrThrow({ model: 'gpt-4.1-mini', max_output_tokens: 350, input: [] }, {}),
@@ -198,7 +198,7 @@ function runChild(args, envOverrides = {}, removeKeys = []) {
     });
     for (let i = 0; i < 20; i += 1) {
       const pre = guard1.preflightOrThrow(tinyBody, { itemId: `S1-${i}`, pass: 1, lang: 'en' });
-      guard1.recordResponse(pre, { status: 200, usage: { input_tokens: 580, output_tokens: 38 } });
+      guard1.recordResponse(pre, { status: 200, usage: { input_tokens: pre.estimate.rawInputTokens, output_tokens: 38 } });
     }
     assert.throws(
       () => guard1.preflightOrThrow(tinyBody, {}),
@@ -219,7 +219,7 @@ function runChild(args, envOverrides = {}, removeKeys = []) {
     const pre2 = guard2.preflightOrThrow(tinyBody, { itemId: 'S2-1', pass: 1, lang: 'he' });
     assert.equal(pre2.callIndex, 21);
     assert.equal(pre2.runCallIndex, 1);
-    guard2.recordResponse(pre2, { status: 200, usage: { input_tokens: 580, output_tokens: 38 } });
+    guard2.recordResponse(pre2, { status: 200, usage: { input_tokens: pre2.estimate.rawInputTokens, output_tokens: 38 } });
     assert.equal(guard2.callsMade, 1, 'maxCalls=20 applies only to this run, not prior ledger calls');
     assert.ok(guard2.cumulativeActualCostUsd > costAfterStage1);
     assert.ok(guard2.cumulativeActualCostUsd <= 1.35);

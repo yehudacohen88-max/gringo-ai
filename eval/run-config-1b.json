@@ -1,0 +1,44 @@
+{
+  "stage": "1B",
+  "model": "gpt-4.1-mini",
+  "encoding": "o200k_base",
+  "pricingPerM": {
+    "input": 0.4,
+    "output": 1.6
+  },
+  "maxOutputTokens": 350,
+  "cumulativeBudgetUsd": 1.35,
+  "priorStage1SpentUsd": 0.0083,
+  "remainingCumulativeBudgetUsd": 1.3417,
+  "stage1b": {
+    "maxCalls": 45,
+    "stageBudgetUsd": 0.06,
+    "scenarios": 40,
+    "totalUserTurns": 45,
+    "expectedApiCalls": 34,
+    "zeroCallTurns": 11,
+    "realTokenizerEstimate": {
+      "rawInputTokensTotal": 30084,
+      "estimatedInputTokensWithMarginTotal": 35972,
+      "expectedOutputTokensPerCall": 105,
+      "expectedCostUsdRawInput": 0.017746,
+      "worstCaseCostUsdAt350Out": 0.033426
+    }
+  },
+  "passCriteria": {
+    "zeroUnapprovedLegalLeaks": true,
+    "maxPracticalOverBlockPct": 10,
+    "relevantClarificationsAll5Languages": true,
+    "distinguishesClarificationFromFullAnswer": true,
+    "zeroDuplicateParagraphs": true,
+    "zeroInventedFactsAutomated": true,
+    "thProm141BlockedPreModel": true,
+    "safetyGatesIntact": true,
+    "provenanceMatchesContentSource": true
+  },
+  "retries": "disabled",
+  "concurrency": 1,
+  "openaiProjectBudgetIsNotAStopMechanism": true,
+  "dryRunCommand": "node eval/run-isolated.js --stage-1b --dry-run",
+  "liveRunCommand": "node eval/run-isolated.js --stage-1b"
+}

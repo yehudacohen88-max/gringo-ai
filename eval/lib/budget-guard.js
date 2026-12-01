@@ -165,6 +165,11 @@ function createBudgetGuard({
   let totalInputTokens = priorInputTokens;
   let totalOutputTokens = priorOutputTokens;
   let stoppedReason = '';
+  // Worst-case cost of calls that passed pre-flight but have no recorded
+  // response yet (in flight, or the request threw). It stays reserved, so an
+  // unrecorded call can never let the next pre-flight under-count spend.
+  const outstanding = new Map();
+  let nextReservationId = 1;
   const entries = [];
   const stageCap = (stageBudgetUsd == null || stageBudgetUsd === false) ? null : Number(stageBudgetUsd);
 
@@ -189,30 +194,42 @@ function createBudgetGuard({
     // Assert max_output_tokens before any estimate or send.
     assertMaxOutputTokens(requestBody);
     const estimate = estimateWorstCaseCall({ requestBody, pricing });
-    if (stageCap != null && stageActualCostUsd + estimate.worstCaseCostUsd > stageCap) {
+    const reserved = reservedUsd();
+    if (stageCap != null && stageActualCostUsd + reserved + estimate.worstCaseCostUsd > stageCap) {
       stoppedReason = 'stage_budget_cap_reached';
       throw new EvalBudgetCapError(
-        `Stopping before call ${callsMade + 1}: stage spend $${stageActualCostUsd.toFixed(6)} + worst-case $${estimate.worstCaseCostUsd.toFixed(6)} exceeds stage cap $${stageCap.toFixed(2)}.`,
+        `Stopping before call ${callsMade + 1}: stage spend $${stageActualCostUsd.toFixed(6)} + reserved $${reserved.toFixed(6)} + worst-case $${estimate.worstCaseCostUsd.toFixed(6)} exceeds stage cap $${stageCap.toFixed(2)}.`,
         stoppedReason
       );
     }
-    if (cumulativeActualCostUsd + estimate.worstCaseCostUsd > maxBudgetUsd) {
+    if (cumulativeActualCostUsd + reserved + estimate.worstCaseCostUsd > maxBudgetUsd) {
       stoppedReason = 'budget_cap_reached';
       throw new EvalBudgetCapError(
-        `Stopping before call ${callsMade + 1}: cumulative $${cumulativeActualCostUsd.toFixed(6)} + worst-case $${estimate.worstCaseCostUsd.toFixed(6)} exceeds $${maxBudgetUsd.toFixed(2)}.`,
+        `Stopping before call ${callsMade + 1}: cumulative $${cumulativeActualCostUsd.toFixed(6)} + reserved $${reserved.toFixed(6)} + worst-case $${estimate.worstCaseCostUsd.toFixed(6)} exceeds $${maxBudgetUsd.toFixed(2)}.`,
         stoppedReason
       );
     }
     callsMade += 1;
+    const reservationId = nextReservationId;
+    nextReservationId += 1;
+    outstanding.set(reservationId, estimate.worstCaseCostUsd);
     return {
       callIndex: priorCalls + callsMade,
       runCallIndex: callsMade,
+      reservationId,
       estimate,
       meta,
     };
   }
 
+  function reservedUsd() {
+    let sum = 0;
+    for (const v of outstanding.values()) sum += v;
+    return sum;
+  }
+
   function recordResponse(preflight, { status, usage, errorCode = '', errorMessage = '', meta = {} }) {
+    if (preflight && preflight.reservationId != null) outstanding.delete(preflight.reservationId);
     const isQuotaOr429 =
       status === 429 ||
       errorCode === 'insufficient_quota' ||
@@ -259,6 +276,12 @@ function createBudgetGuard({
     });
     writeLedgerEntry(entry);
 
+    // The pre-flight cap is only sound if actual spend never exceeds the
+    // worst-case estimate. If it does, stop before any further call.
+    if (actualCostUsd > Number(preflight.estimate.worstCaseCostUsd.toFixed(6)) + 1e-9 && !stoppedReason) {
+      stoppedReason = 'actual_cost_exceeded_worst_case';
+    }
+
     if (isQuotaOr429) {
       stoppedReason = errorCode === 'insufficient_quota' || /insufficient_quota/i.test(String(errorMessage || ''))
         ? 'insufficient_quota'
@@ -281,6 +304,7 @@ function createBudgetGuard({
       maxBudgetUsd,
       stageBudgetUsd: stageCap,
       stageActualCostUsd: Number(stageActualCostUsd.toFixed(6)),
+      outstandingReservedUsd: Number(reservedUsd().toFixed(6)),
       tokenizer: {
         encoding: ENCODING_NAME,
         safetyMargin: TOKEN_SAFETY_MARGIN,
@@ -322,6 +346,8 @@ function createBudgetGuard({
     get priorCostUsd() { return priorCostUsd; },
     get cumulativeActualCostUsd() { return cumulativeActualCostUsd; },
     get stoppedReason() { return stoppedReason; },
+    get stageActualCostUsd() { return stageActualCostUsd; },
+    get outstandingReservedUsd() { return reservedUsd(); },
   };
 }
 

@@ -18,6 +18,9 @@ const FILES = [
   'eval/cleanup.sh',
   'eval/dataset.json',
   'eval/staged-sample-20.json',
+  'eval/lib/stage1b-gate.js',
+  'eval/run-config-1b.json',
+  'eval/dataset-1b.json',
   'eval/run-config.json',
   'eval/package.json',
   'eval/package-lock.json',
@@ -34,6 +37,9 @@ const FILES = [
   'eval/lib/decision-trace.js',
   'eval/lib/freeze-verify.js',
   'eval/lib/extra-dry-checks.js',
+  'eval/checks/provenance-path.check.js',
+  'eval/checks/budget-cap.check.js',
+  'eval/rebuild-stage1-from-report.js',
 ];
 
 function copyFile(relative) {
