@@ -37,6 +37,9 @@ const FILES = [
   'eval/lib/decision-trace.js',
   'eval/lib/freeze-verify.js',
   'eval/lib/extra-dry-checks.js',
+  'eval/checks/provenance-path.check.js',
+  'eval/checks/budget-cap.check.js',
+  'eval/rebuild-stage1-from-report.js',
 ];
 
 function copyFile(relative) {

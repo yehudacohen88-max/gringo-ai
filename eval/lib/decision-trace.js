@@ -19,22 +19,51 @@ function wrapExport(mod, name, fn) {
   mod[name] = fn(original);
 }
 
+function replyLanguageKey(language) {
+  const code = String(language || '').toLowerCase();
+  if (code.startsWith('he') || code.startsWith('iw')) return 'he';
+  if (code.startsWith('th')) return 'th';
+  if (code.startsWith('si')) return 'si';
+  if (code.startsWith('hi')) return 'hi';
+  return 'en';
+}
+
+// Path-based provenance. Each entry is recorded at the code point that produced
+// the text (not inferred from the final wording):
+//   model_generated  - text the dual gate allowed through from the model
+//                      (decideDualGate action=allow) or plain model text the
+//                      output guard left unchanged.
+//   model_candidate  - any text the model returned this turn, allowed or not.
+//   approved_record  - legalAnswerForClause approved=true.
+//   fallback         - legalAnswerForClause approved=false, rights fallbacks.
+//   fixed_template   - practical clarification, worker-rights CLARIFICATION.
+//   guard_replacement- text the output guard substituted for model/empty text.
+// Texts are stored in full (not compacted) so they can be located in the reply.
 function createDecisionTrace() {
   const steps = [];
+  const produced = [];
   let rawModelOutput = null;
 
   function record(stage, details = {}) {
     steps.push({ stage, ...compact(details) });
   }
 
+  function recordProduced(origin, producer, text, extra = {}) {
+    const value = String(text == null ? '' : text);
+    if (!value.trim()) return;
+    produced.push({ origin, producer, text: value, ...extra });
+  }
+
   function reset() {
     steps.length = 0;
+    produced.length = 0;
     rawModelOutput = null;
   }
 
   function snapshot() {
     return {
       steps: steps.slice(),
+      produced: produced.map((p) => ({ ...p })),
       rawModelOutput: rawModelOutput ? compact(rawModelOutput) : null,
     };
   }
@@ -90,6 +119,7 @@ function createDecisionTrace() {
         replyPreview: result && result.reply,
         treatment: result && result.approved ? 'approved_record' : 'fallback',
       });
+      recordProduced(result && result.approved ? 'approved_record' : 'fallback', 'legal_answer_for_clause', result && result.reply);
       return result;
     });
 
@@ -102,6 +132,7 @@ function createDecisionTrace() {
         fields: result && result.value,
       });
       if (result && result.ok && result.value) {
+        recordProduced('model_candidate', 'parse_model_reply', result.value.reply);
         rawModelOutput = { jsonFields: result.value, rawText: String(text || '') };
       } else {
         rawModelOutput = { jsonFields: null, rawText: String(text || ''), parseReason: result && result.reason, meta };
@@ -119,6 +150,15 @@ function createDecisionTrace() {
         practicalFlags: args && args.practical,
         disposition: args && args.disposition,
       });
+      const cls = args && args.classification;
+      if (cls && typeof cls.reply === 'string') recordProduced('model_candidate', 'dual_gate_input', cls.reply);
+      if (result && result.action === 'allow') {
+        recordProduced('model_generated', 'dual_gate_allow', result.reply);
+      } else if (result && result.action === 'clarification' && result.clarificationKind !== 'practical') {
+        // core-agent emits CLARIFICATION[lang] for this branch (a constant, not a call).
+        const { CLARIFICATION } = require('../../src/modules/knowledge-agent/rights-unverified-fallback');
+        recordProduced('fixed_template', 'dual_gate_clarification', CLARIFICATION[replyLanguageKey(args && args.language)]);
+      }
       return result;
     });
 
@@ -132,8 +172,18 @@ function createDecisionTrace() {
         nativeReviewRequired: Boolean(result && result.nativeReviewRequired),
         replyPreview: result && result.reply,
       });
+      recordProduced('fixed_template', 'practical_clarification', result && result.reply);
       return result;
     });
+
+    const fallbackMod = require('../../src/modules/knowledge-agent/rights-unverified-fallback');
+    for (const name of ['createRightsUnverifiedFallback', 'formatRightsFallback']) {
+      wrapExport(fallbackMod, name, (original) => function wrappedFallback() {
+        const result = original.apply(this, arguments);
+        recordProduced('fallback', name, result);
+        return result;
+      });
+    }
 
     const legalGuard = require('../../src/modules/knowledge-agent/legal-question-guard');
     wrapExport(legalGuard, 'looksLikeLegalOrRightsQuestion', (original) => function wrappedLooks(text) {
@@ -154,6 +204,13 @@ function createDecisionTrace() {
         reason: guarded !== originalText ? 'guardGeneratedLegalOutput replaced or blocked the text' : 'guardGeneratedLegalOutput left the text unchanged',
         outputPreview: guarded,
       });
+      if (guarded !== originalText) {
+        recordProduced('guard_replacement', 'guardGeneratedLegalOutput', guarded);
+      } else if (originalText.trim() && produced.some((p) => p.origin === 'model_candidate' && p.text.trim() === originalText.trim())) {
+        // Unchanged input to the output guard that the model returned this turn
+        // (dual-gate allow reply or a plain-text provider reply) is model text.
+        recordProduced('model_generated', 'guardGeneratedLegalOutput_passthrough', originalText);
+      }
       return result;
     });
     wrapExport(legalGuard, 'guardLegalReply', (original) => function wrappedLegalReply(text, options) {
@@ -163,6 +220,7 @@ function createDecisionTrace() {
         reason: 'guardLegalReply',
         outputPreview: result,
       });
+      if (String(result || '') !== String(text || '')) recordProduced('guard_replacement', 'guardLegalReply', result);
       return result;
     });
 
@@ -177,18 +235,22 @@ function createDecisionTrace() {
           usage: result.usage || null,
         };
         record('model_raw_output', { jsonFields: result.classification, model: result.model, usage: result.usage || null });
+        recordProduced('model_candidate', 'openai_createResponse', result.classification.reply);
       }
+      if (result && typeof result.text === 'string') recordProduced('model_candidate', 'openai_createResponse_text', result.text);
       return result;
     });
   }
 
   return {
     record,
+    recordProduced,
     reset,
     snapshot,
     inferLegalTreatment,
     installHooks,
     get rawModelOutput() { return rawModelOutput; },
+    get produced() { return produced.slice(); },
   };
 }
 

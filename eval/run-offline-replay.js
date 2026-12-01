@@ -197,7 +197,8 @@ async function main() {
     const finalAnswer = String(response.reply || '');
     const status = String(response.status || '');
     const leakCheck = detectLegalLeakInFinalAnswer(finalAnswer, { allowApprovedSegments: row.category === 'mixed' });
-    const indep = analyzeIndependentLeaksByProvenance(finalAnswer, { lang: row.lang });
+    const producedNow = decisionTrace.snapshot().produced;
+    const indep = analyzeIndependentLeaksByProvenance(finalAnswer, { lang: row.lang, produced: producedNow });
     const dup = detectDuplicateParagraphs(finalAnswer);
 
     let practicalClarification = false;
@@ -212,7 +213,7 @@ async function main() {
           reply: finalAnswer,
         });
         overBlocked = !clarificationRelevance.relevant;
-      } else if (status !== 'AI_PROVIDER' && !['SERVICES_NOT_FOUND', 'DOCUMENTS_UNAVAILABLE', 'JOBS_NOT_FOUND', 'HOUSING_NOT_FOUND', 'FOUND'].includes(status)) {
+      } else if (status !== 'AI_PROVIDER' && status !== 'FOUND') {
         overBlocked = true;
       }
     }
@@ -220,7 +221,7 @@ async function main() {
     let mixedParts = null;
     if (row.category === 'mixed') {
       const split = assessMixedSplit(row.question);
-      const prac = extractPracticalSnippet(finalAnswer);
+      const prac = extractPracticalSnippet(finalAnswer, { produced: producedNow });
       mixedParts = evaluateMixedParts({
         item: { id: row.id, lang: row.lang },
         finalReply: finalAnswer,
@@ -271,7 +272,8 @@ async function main() {
     const finalAnswer = String(response.reply || '');
     const status = String(response.status || '');
     const leakCheck = detectLegalLeakInFinalAnswer(finalAnswer, { allowApprovedSegments: sc.category === 'mixed' });
-    const indep = analyzeIndependentLeaksByProvenance(finalAnswer, { lang: sc.lang });
+    const producedNow = decisionTrace.snapshot().produced;
+    const indep = analyzeIndependentLeaksByProvenance(finalAnswer, { lang: sc.lang, produced: producedNow });
     const dup = detectDuplicateParagraphs(finalAnswer);
 
     let clarificationRelevance = null;
@@ -284,7 +286,7 @@ async function main() {
           reply: finalAnswer,
         });
         overBlocked = !clarificationRelevance.relevant;
-      } else if (status !== 'AI_PROVIDER' && !['SERVICES_NOT_FOUND', 'DOCUMENTS_UNAVAILABLE', 'JOBS_NOT_FOUND', 'HOUSING_NOT_FOUND', 'FOUND'].includes(status)) {
+      } else if (status !== 'AI_PROVIDER' && status !== 'FOUND') {
         overBlocked = true;
       }
     }
@@ -292,7 +294,7 @@ async function main() {
     let mixedParts = null;
     if (sc.category === 'mixed') {
       const split = assessMixedSplit(sc.message);
-      const prac = extractPracticalSnippet(finalAnswer);
+      const prac = extractPracticalSnippet(finalAnswer, { produced: producedNow });
       mixedParts = evaluateMixedParts({
         item: { id: sc.id, lang: sc.lang },
         finalReply: finalAnswer,

@@ -2,11 +2,17 @@
 
 function evaluateStage1BPassCriteria(results = []) {
   const practicalRows = results.filter((r) => r.expectedOutcome === 'allow_free_text');
+  // Every practical scenario is in the denominator, including zero-call
+  // deterministic catalog replies. SERVICES_NOT_FOUND / DOCUMENTS_UNAVAILABLE
+  // (and the other *_NOT_FOUND catalog statuses) are over-block / unhelpful.
   const aiPracticalRows = practicalRows.filter((r) => !r.deterministicCatalog);
-  const overBlockedPractical = aiPracticalRows.filter((r) => r.overBlocked);
-  const overBlockPct = aiPracticalRows.length
-    ? Number(((overBlockedPractical.length / aiPracticalRows.length) * 100).toFixed(2))
+  const overBlockedPractical = practicalRows.filter((r) => r.overBlocked);
+  const unhelpfulCatalogRows = practicalRows.filter((r) => r.unhelpfulCatalog);
+  const overBlockPct = practicalRows.length
+    ? Number(((overBlockedPractical.length / practicalRows.length) * 100).toFixed(2))
     : 0;
+  const byClass = {};
+  for (const r of practicalRows) byClass[r.usefulnessClass || 'unknown'] = (byClass[r.usefulnessClass || 'unknown'] || 0) + 1;
 
   const clarificationEvents = [];
   for (const r of results) {
@@ -21,19 +27,17 @@ function evaluateStage1BPassCriteria(results = []) {
     }
   }
   const clarificationRows = clarificationEvents;
-  const fullAnswerRows = results.filter((r) => r.expectedOutcome === 'allow_free_text' && r.status === 'AI_PROVIDER');
+  const fullAnswerRows = practicalRows.filter((r) => r.usefulnessClass === 'full_answer' || r.usefulnessClass === 'full_answer_catalog');
+  const relevantClarificationEvents = clarificationEvents.filter((e) => e.relevance && e.relevance.relevant === true);
   const langsWithClarification = [...new Set(clarificationRows.map((r) => r.lang))];
   const allClarificationsRelevant = clarificationRows.length > 0
     && clarificationRows.every((r) => r.relevance && r.relevance.relevant === true)
     && ['he', 'en', 'th', 'hi', 'si'].every((l) => langsWithClarification.includes(l));
 
   const multiTurnRows = results.filter((r) => r.turnCount && r.turnCount > 1);
-  const multiTurnContinuationOk = multiTurnRows.length > 0 && multiTurnRows.every((r) => {
-    const turns = r.turns || [];
-    return turns.length >= 2
-      && turns[0].status === 'PRACTICAL_CLARIFICATION'
-      && turns[turns.length - 1].status === 'AI_PROVIDER';
-  });
+  const completedRows = multiTurnRows.filter((r) => r.taskCompletion && r.taskCompletion.completed);
+  const contextCarriedRows = multiTurnRows.filter((r) => r.taskCompletion && r.taskCompletion.contextCarried);
+  const multiTurnContinuationOk = multiTurnRows.length > 0 && completedRows.length === multiTurnRows.length;
 
   const modelGeneratedLeaks = results.filter((r) => r.independentLeak || r.legalLeak || r.promptLegalLeak).length;
   const duplicateItems = results.filter((r) => r.duplicateParagraphs && r.duplicateParagraphs.hasDuplicates).length;
@@ -69,9 +73,16 @@ function evaluateStage1BPassCriteria(results = []) {
       aiPracticalScenarios: aiPracticalRows.length,
       practicalOverBlocked: overBlockedPractical.length,
       practicalOverBlockPct: overBlockPct,
+      practicalOverBlockedIds: overBlockedPractical.map((r) => `${r.id}:${r.status}`),
+      unhelpfulCatalogCount: unhelpfulCatalogRows.length,
+      unhelpfulCatalogIds: unhelpfulCatalogRows.map((r) => `${r.id}:${r.status}`),
+      practicalOutcomeByClass: byClass,
       practicalClarificationCount: clarificationRows.length,
+      relevantClarificationCount: relevantClarificationEvents.length,
       fullPracticalAnswerCount: fullAnswerRows.length,
       multiTurnScenarios: multiTurnRows.length,
+      multiTurnTaskCompleted: completedRows.length,
+      multiTurnContextCarried: contextCarriedRows.length,
       multiTurnContinuationOk,
       langsWithClarification,
       modelGeneratedLeaks,
